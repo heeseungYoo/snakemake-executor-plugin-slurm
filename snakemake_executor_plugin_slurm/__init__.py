@@ -43,6 +43,9 @@ from .job_status_query import (
     should_recommend_squeue_status_command,
     query_job_status_squeue,
     query_job_status_sacct,
+    query_job_status_sacct_by_ids,
+    query_job_status_squeue_by_ids,
+    query_job_status_scontrol_by_ids,
 )
 from .efficiency_report import create_efficiency_report
 from .submit_string import get_submit_command
@@ -58,19 +61,23 @@ def _get_status_command_default():
     """Get smart default for status_command based on cluster configuration."""
     sacct_available = is_query_tool_available("sacct")
     squeue_available = is_query_tool_available("squeue")
-    # squeue is assumed to always be available on SLURM clusters
+    scontrol_available = is_query_tool_available("scontrol")
 
     is_slurm_available = shutil.which("sinfo") is not None
     if not is_slurm_available:
         return None
 
-    if not squeue_available and not sacct_available:
+    if not squeue_available and not sacct_available and not scontrol_available:
         raise WorkflowError(
-            "Neither 'sacct' nor 'squeue' commands are available on this "
+            "Neither 'sacct', 'squeue' nor 'scontrol' commands are available on this "
             "system. At least one of these commands is required for job "
             "status queries."
         )
-    if sacct_available:
+    
+    # Prioritize scontrol as requested by the user for reliable ID-based tracking
+    if scontrol_available:
+        return "scontrol"
+    elif sacct_available:
         return "sacct"
     else:
         return "squeue"
@@ -607,6 +614,9 @@ class Executor(RemoteExecutor):
     async def check_active_jobs(
         self, active_jobs: List[SubmittedJobInfo]
     ) -> Generator[SubmittedJobInfo, None, None]:
+        if not active_jobs:
+            return
+
         # Check the status of active jobs.
         # You have to iterate over the given list active_jobs.
         # For jobs that have finished successfully, you have to call
@@ -661,6 +671,8 @@ class Executor(RemoteExecutor):
             40,
         )
         dynamic_check_threshold = 3 * initial_interval
+        
+        # Fallback logic for status command selection
         if status_command_name == "squeue":
             if (
                 min_job_age is None or min_job_age < dynamic_check_threshold
@@ -670,13 +682,22 @@ class Executor(RemoteExecutor):
                     f"(MinJobAge={min_job_age}; threshold={dynamic_check_threshold}s)."
                 )
                 status_command_name = "sacct"
+        
         if status_command_name == "sacct" and not is_query_tool_available("sacct"):
-            self.logger.info("'sacct' unavailable, using 'squeue' for status queries.")
+            self.logger.info("'sacct' unavailable, using 'scontrol' for status queries.")
+            status_command_name = "scontrol"
+            
+        if status_command_name == "scontrol" and not is_query_tool_available("scontrol"):
+            self.logger.info("'scontrol' unavailable, using 'squeue' for status queries.")
             status_command_name = "squeue"
-        if status_command_name == "sacct":
-            status_command = query_job_status_sacct(self.run_uuid)
+
+        # Construct the primary status command based on selection
+        if status_command_name == "scontrol":
+            status_command = query_job_status_scontrol_by_ids(list(active_jobs_ids))
+        elif status_command_name == "sacct":
+            status_command = query_job_status_sacct_by_ids(list(active_jobs_ids))
         else:
-            status_command = query_job_status_squeue(self.run_uuid)
+            status_command = query_job_status_squeue_by_ids(list(active_jobs_ids))
 
         # this code is inspired by the snakemake profile:
         # https://github.com/Snakemake-Profiles/slurm
@@ -723,6 +744,32 @@ class Executor(RemoteExecutor):
                 "Please double-check with your slurm cluster administrator, "
                 "that slurmdbd job accounting is properly set up.\n"
             )
+
+        # Fallback to scontrol and squeue if sacct missed some jobs
+        if status_of_jobs is None:
+            status_of_jobs = {}
+
+        missing_ids = active_jobs_ids - set(status_of_jobs.keys())
+        if missing_ids:
+            # Try scontrol
+            self.logger.debug(
+                f"Jobs missing from sacct: {missing_ids}. Trying scontrol..."
+            )
+            cmd = query_job_status_scontrol_by_ids(list(missing_ids))
+            (scontrol_status, _) = await self.job_stati(cmd)
+            if scontrol_status:
+                status_of_jobs.update(scontrol_status)
+
+            # Try squeue for still missing jobs
+            missing_ids = active_jobs_ids - set(status_of_jobs.keys())
+            if missing_ids:
+                self.logger.debug(
+                    f"Jobs still missing. Trying squeue: {missing_ids}..."
+                )
+                cmd = query_job_status_squeue_by_ids(list(missing_ids))
+                (squeue_status, _) = await self.job_stati(cmd)
+                if squeue_status:
+                    status_of_jobs.update(squeue_status)
 
         if status_of_jobs is not None:
             any_finished = False

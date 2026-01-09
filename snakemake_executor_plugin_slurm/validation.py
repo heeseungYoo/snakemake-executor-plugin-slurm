@@ -117,9 +117,9 @@ def validate_executor_settings(settings, logger=None):
     """
     # status_command: only allow known values
     if settings.status_command is not None:
-        if settings.status_command not in {"sacct", "squeue"}:
+        if settings.status_command not in {"sacct", "squeue", "scontrol"}:
             raise WorkflowError(
-                "Invalid status command. Allowed values are 'sacct' or 'squeue'."
+                "Invalid status command. Allowed values are 'sacct', 'squeue', or 'scontrol'."
             )
     # status_attempts
     if settings.status_attempts is not None:
