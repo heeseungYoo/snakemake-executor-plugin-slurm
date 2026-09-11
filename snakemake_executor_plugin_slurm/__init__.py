@@ -46,6 +46,7 @@ from .job_status_query import (
     query_job_status_sacct_by_ids,
     query_job_status_squeue_by_ids,
     query_job_status_scontrol_by_ids,
+    probe_forgotten_job_ids,
 )
 from .efficiency_report import create_efficiency_report
 from .submit_string import get_submit_command
@@ -771,6 +772,26 @@ class Executor(RemoteExecutor):
                 if squeue_status:
                     status_of_jobs.update(squeue_status)
 
+        # Every source above can only describe a job SLURM still remembers.
+        # Once slurmctld purges a finished job (MinJobAge) and sacct is not
+        # available to answer for it, the job would otherwise stay 'active'
+        # for the rest of the workflow and stall the scheduler. Ask SLURM
+        # whether it has genuinely forgotten those ids, and if so let them
+        # take the UNKNOWN path below, where Snakemake's own output check
+        # decides whether the job actually delivered.
+        missing_ids = active_jobs_ids - set(status_of_jobs.keys())
+        if missing_ids:
+            forgotten_ids = probe_forgotten_job_ids(list(missing_ids))
+            if forgotten_ids:
+                self.logger.warning(
+                    "SLURM no longer knows the following job ids, which means "
+                    "they finished more than MinJobAge ago and no accounting "
+                    "is available to report their final state: "
+                    f"{forgotten_ids}. Treating them as finished and relying "
+                    "on the presence of their output files."
+                )
+                status_of_jobs.update({jobid: "UNKNOWN" for jobid in forgotten_ids})
+
         if status_of_jobs is not None:
             any_finished = False
             for j in active_jobs:
@@ -815,7 +836,10 @@ We leave it to SLURM to resume your job(s)"""
                     # so we assume it is finished
                     self.report_job_success(j)
                     any_finished = True
-                    active_jobs_seen_by_sacct.remove(j.external_jobid)
+                    # discard, not remove: a purged job resolved by
+                    # probe_forgotten_job_ids was never in this round's status
+                    # output, so it never entered the seen-set.
+                    active_jobs_seen_by_sacct.discard(j.external_jobid)
                 elif status in fail_stati:
                     msg = (
                         f"SLURM-job '{j.external_jobid}' failed, SLURM status is: "

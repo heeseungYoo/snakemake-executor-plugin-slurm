@@ -220,3 +220,37 @@ def query_job_status_squeue(runid) -> list:
     query_command = " ".join(shlex.split(query_command))
 
     return query_command
+
+
+def probe_forgotten_job_ids(job_ids: list) -> set:
+    """Return the job ids SLURM positively reports as unknown.
+
+    slurmctld purges a finished job after MinJobAge (300s here). Where sacct
+    is unavailable no status source can describe such a job any more: every
+    query simply fails, the job never shows up in the status mapping, and the
+    executor waits for it forever even though it finished long ago.
+
+    Absence alone is not enough to act on -- a controller outage looks the
+    same from the caller's side. `scontrol show job <id>` does tell the two
+    apart: a purged id gives "Invalid job id specified", while a broken query
+    gives something else entirely. So probe one id at a time and report only
+    the first kind, leaving genuinely unanswerable ids to be retried.
+    """
+    forgotten = set()
+    for job_id in job_ids:
+        try:
+            subprocess.run(
+                ["scontrol", "show", "job", str(job_id)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.CalledProcessError as e:
+            if "Invalid job id specified" in (e.stderr or ""):
+                forgotten.add(str(job_id))
+        except (subprocess.TimeoutExpired, OSError):
+            # Nothing learned about this id; let the next round retry it.
+            continue
+
+    return forgotten
